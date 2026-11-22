@@ -13,24 +13,24 @@ nav_order: 3
 # Summary
 [summary]: #summary
 
-This proposal introduces a compatibility layer that enables existing Hyperledger Fabric chaincodes using supported shim APIs to run on Fabric-X without modifying their business logic. It provides an execution environment that translates Fabric chaincode operations into Fabric-X transactions, while supporting multi-organization endorsement, chaincode lifecycle management, and pluggable orchestrator discovery. The goal is to simplify migration from Fabric to Fabric-X while preserving the existing chaincode programming model.
+This proposal introduces an incremental compatibility layer that enables existing Hyperledger Fabric chaincodes using supported shim APIs to run on Fabric-X without modifying their business logic. It provides an execution environment that translates Fabric chaincode operations into Fabric-X transactions, while supporting multi-organization endorsement,local CCaaS registration and native Fabric-X chaincode-definition deployment through fxconfig, and pluggable orchestrator discovery. The goal is to simplify migration from Fabric to Fabric-X while preserving the existing chaincode programming model.
 
 # Motivation
 [motivation]: #motivation
 
 Fabric-X introduces a modular transaction processing architecture designed for improved performance and scalability. However, unlike traditional Hyperledger Fabric, it does not provide a native chaincode execution environment. Organizations with existing Fabric applications therefore face significant migration challenges, as their chaincodes cannot be directly executed on Fabric-X without additional infrastructure or modifications.
 
-The proposed compatibility layer addresses this challenge by enabling existing Fabric chaincodes to execute on Fabric-X with minimal modifications. This allows organizations to preserve their chaincode business logic while adopting Fabric-X's transaction processing model, reducing migration complexity and development effort.The Orchestrator may also expose a Fabric Gateway compatible client interface to minimize changes to existing applications, supporting query only evaluation and transaction submission workflows. This remains a design goal alongside support for custom client APIs.
+The proposed compatibility layer addresses this challenge by enabling existing Fabric chaincodes to execute on Fabric-X with minimal modifications. This allows organizations to preserve their chaincode business logic while adopting Fabric-X's transaction processing model, reducing migration complexity and development effort. The Orchestrator also provides a Fabric Gateway-compatible client interface for evaluation, endorsement, transaction submission, commit status, and chaincode event subscription, alongside support for custom client APIs.
 
 The main objectives are:
 
 - Run existing Go chaincodes using Chaincode-as-a-Service (CCaaS).
 - Support multi-organization execution and endorsement.
-- Provide Fabric compatible chaincode lifecycle operations.
+- Support local CCaaS registration and chaincode definition deployment through native Fabric-X fxconfig
 - Allow pluggable discovery and integration with Fabric-X components.
 - Support transaction coordination, duplicate detection, and finality tracking.
 
-Together, these capabilities aim to simplify migration while preserving familiar Fabric workflows and leveraging Fabric-X's transaction processing model.
+Together, these capabilities aim to simplify migration while preserving the Fabric chaincode programming and invocation model, while adopting Fabric-X-native administrative deployment and transaction processing.
 
 # Guide-level explanation
 [guide-level-explanation]: #guide-level-explanation
@@ -44,7 +44,7 @@ The architecture consists of the following components:
 | **Orchestrator** | Coordinates execution across organizations, collects endorsements, and submits transactions |
 | **Compatibility Helper** | Handles Fabric shim communication and translates chaincode state requests into Fabric-X-compatible operations |
 | **Chaincode Service** | Hosts and executes existing Fabric chaincodes as independent CCaaS services |
-| **Lifecycle Manager** | Manages chaincode installation, organizational approvals, and committed definitions |
+| **Lifecycle Manager** | Registers local CCaaS runtimes, prepares chaincode definition deployment artifacts and loads ledger committed definitions |
 | **Discovery Resolver** | Locates and selects Orchestrator instances through configurable discovery mechanisms |
 
 ## Chaincode execution
@@ -65,18 +65,18 @@ From the application's perspective, the existing organizational endorsement requ
 
 ## Chaincode lifecycle management
 
-Developers can use familiar lifecycle operations such as `package`, `install`, `approveformyorg`, `checkcommitreadiness`, `commit`, and `querycommitted` to manage their chaincodes.
+Operators use install to register a CCaaS runtime with a local Orchestrator instance and queryinstalled to inspect instance-local registrations. Installation does not approve or commit a chaincode definition on the ledger. To deploy a definition, the compatibility layer prepares an unsigned Fabric-X lifecycle transaction artifact; organization administrators endorse the same artifact using fxconfig tx endorse, combine endorsements with fxconfig tx merge, and submit the transaction using fxconfig tx submit.
 
-Once a chaincode definition is committed, newly started Orchestrators within the same organization can retrieve the committed chaincode definition without repeating the commitment process. This simplifies chaincode management across multiple instances.
+Once committed, chaincode definitions are stored on the Fabric-X ledger. Orchestrators load those definitions during startup and as needed during subsequent use, so definitions need not be redeployed for newly started instances. Local CCaaS registration remains instance specific.
 
 
 ## Lifecycle state and commitment
 
-The Lifecycle Manager maintains organizational approvals in each Orchestrator's instance-local, in-memory store. During `checkcommitreadiness`, the initiating Orchestrator verifies approvals from participating organizations through RPC requests. These approvals are not persisted on the Fabric-X ledger or shared automatically across instances.
+Lifecycle state is divided between instance local CCaaS registration and ledger backed committed definitions. install and queryinstalled operate on local registrations.
 
-Once the required approvals are obtained, the initiating Orchestrator submits the committed chaincode definition as a Fabric-X transaction into a configurable lifecycle namespace (`lifecycle-namespace`, default `0`). Committed definitions are stored as ledger-backed metadata and reconstructed by Orchestrators during startup.
+For deployment or sequence upgrades, the Orchestrator prepares an unsigned transaction artifact encoding the proposed chaincode definition. Organization administrators endorse the same artifact with fxconfig tx endorse; the endorsements are combined with fxconfig tx merge, and the resulting transaction is sent to Fabric-X with fxconfig tx submit.
 
-Application namespace creation and endorsement policy configuration remain separate Fabric-X operations. Approval checks are performed by the Lifecycle Manager, while Fabric-X validates the resulting lifecycle transaction according to the lifecycle namespace's policy.
+Committed definitions remain ledger backed metadata in a configurable lifecycle namespace (lifecycle-namespace, default 0). Orchestrators load committed definitions from ledger state at startup and during subsequent use. Application namespace creation and application endorsement policy configuration remain separate Fabric-X administrative operations.
 
 ## Orchestrator discovery and availability
 
@@ -84,9 +84,9 @@ Organizations are not restricted to a single Orchestrator instance. Multiple ins
 
 The compatibility layer provides a pluggable discovery interface that resolves these instances through static configuration or dynamic resolution, allowing multiple instances to be associated with the same organization.
 
-In case of multi-Org Endorsement The initiating Orchestrator selects an instance from the resolved endpoints and forwards the transaction proposal for execution and endorsement. This enables flexible deployment and workload distribution without modifying existing chaincodes or endorsement requirements.
+For multi-organization endorsement, the initiating Orchestrator tries configured remote Orchestrator endpoints in order and forwards the original proposal for independent execution and endorsement. This provides fallback among remote endpoints without changing chaincode logic or endorsement requirements.
 
-Each Orchestrator also maintains a transaction store that tracks transaction IDs and their execution states. This helps identify repeated requests and prevent unnecessary execution or submission.
+Each Orchestrator maintains an instance local transaction store for active and unresolved submitted transactions. Transaction IDs suppress duplicate processing while their records exist, terminal records are removed rather than retained as a permanent response cache.
 
 # Reference-level explanation
 [reference-level-explanation]: #reference-level-explanation
@@ -111,7 +111,7 @@ This separation allows the compatibility layer to reuse existing Fabric chaincod
 
 When an Orchestrator receives a transaction proposal, it resolves the corresponding chaincode runtime and invokes it through the embedded compatibility helper.
 
-The Orchestrator handles client requests through its client facing interface, with Fabric Gateway compatibility as a design goal. `Evaluate` executes chaincode without submitting a transaction, while `Endorse` collects the required endorsements, `Submit` forwards the signed transaction for ordering, and `CommitStatus` retrieves its final outcome through the Notification Service.
+The Orchestrator exposes a Fabric Gateway-compatible client interface supporting `Evaluate`, `Endorse`, `Submit`, `CommitStatus`, and `ChaincodeEvents`. `Evaluate` executes chaincode without submitting a transaction, while `Endorse` collects the required endorsements, `Submit` forwards the signed transaction for ordering, and `CommitStatus` checks recorded transaction outcomes through the Query Service and uses the Notification Service while awaiting finality, with request scoped status rechecks. `ChaincodeEvents` allows clients to subscribe to committed chaincode events.
 
 The helper processes Fabric shim messages and translates state requests into operations supported by Fabric-X. Direct key-based reads are retrieved from committed state through the Committer Query Service, recording each key's version or absence in the transaction's read set for MVCC validation. Writes and deletions are collected in the transaction's write set without modifying committed ledger state. Subsequent reads continue to retrieve committed values rather than the transaction's pending writes, preserving Fabric's execution semantics.
 
@@ -121,7 +121,7 @@ Each organization signs the Fabric-X namespace transaction contents, including t
 
 The Fabric-X SDK provides reusable functionality for transaction construction, identity handling, and interaction with Fabric-X services. The resulting transaction is submitted to the Ordering Service, while its commit status is observed through the Notification Service.
 
-Chaincode events generated through **SetEvent** are included in the endorsed transaction metadata using the Fabric-X SDK. The event name and payload are stored in **applicationpb.Tx.Metadata[0]** and carried into the ordered block. After receiving **COMMITTED** finality, the Orchestrator returns the event in the invocation response.
+Chaincode events generated through `SetEvent` are included in the endorsed transaction metadata using the Fabric-X SDK. The event name and payload are encoded using the SDK's `metadatapb.Metadata` structure, which defines `event_name` and `event`, and are stored in `applicationpb.Tx.Metadata[0]` following the SDK's existing convention. The metadata index is currently not configurable in the compatibility layer, and potential conflicts with other metadata consumers require consideration. After receiving `COMMITTED` finality, the Orchestrator returns the event in the invocation response. Clients can also subscribe to committed chaincode events through the Fabric Gateway-compatible `ChaincodeEvents` interface, implemented using Fabric-X's committed-block services.
 
 ## Coordination
 
@@ -129,7 +129,7 @@ The initiating Orchestrator coordinates transaction execution and endorsement ac
 
 Inter-Orchestrator communication supports configurable mutually authenticated TLS (mTLS). Each participating Orchestrator independently verifies the original client's proposal signature, MSP identity, and invocation permissions against configured trust and authorization policies before execution and endorsement. These checks operate independently of endpoint discovery.
 
-Each participating Orchestrator independently executes the chaincode against committed state obtained through its Query Service and returns its execution response, read-write set, and endorsement. The initiating Orchestrator compares these results and combines endorsements only when they agree; otherwise, submission is aborted. The compatibility layer does not enforce shared ledger snapshots across organizations, leaving final transaction validation and commitment to Fabric-X.
+Each participating Orchestrator independently executes the chaincode against committed state obtained through its Query Service and returns its execution response, read-write set, and endorsement. The initiating Orchestrator compares these results and combines endorsements only when they agree; otherwise, submission is aborted. Each organization establishes and releases its own consistent committed state view during execution the compatibility layer does not pin a shared snapshot across organizations. Final transaction validation and commitment remain with Fabric-X.
 
 Once the endorsements are collected, the initiating Orchestrator constructs the Fabric-X transaction using the SDK and submits it to the Ordering Service. The transaction's final outcome is then observed through the Notification Service.
 
@@ -148,18 +148,35 @@ To reduce redundant processing, the Orchestrator maintains a transaction store w
 - `IN_PROGRESS`: Transaction execution has started.
 - `EXECUTED`: Execution results have been collected.
 - `SUBMITTED`: Transaction has been submitted for ordering.
-- `COMPLETED`: A final transaction outcome has been observed.
+- `COMPLETED`: A successful final outcome has been observed.
+- `FAILED`: A failed final outcome has been observed.
 
-These states help identify repeated requests and track execution progress. Additional recovery and synchronization mechanisms may be required when multiple Orchestrators process transactions concurrently or restart during execution.
+The store retains active and unresolved submitted transactions, while terminal records are removed after completion. Duplicate detection applies only while a record exists. Additional recovery and synchronization mechanisms may be required when multiple Orchestrators process transactions concurrently or restart during execution.
 
-If an Orchestrator or Query Service times out, requests may be redirected to another instance, subject to transaction recovery and consistency requirements. If required endorsements cannot be obtained, submission is aborted. Transaction IDs identify client retries to prevent duplicate processing. Submitted transactions without finality notifications remain SUBMITTED until their outcome is confirmed, without automatic re-submission.
+If an Orchestrator or Query Service times out, requests may be redirected to another instance, subject to transaction recovery and consistency requirements. If required endorsements cannot be obtained, submission is aborted. Transaction IDs identify client retries to prevent duplicate processing. Submitted transactions without finality notifications remain SUBMITTED until their outcome is confirmed, without automatic re-submission. Later submissions may trigger bounded asynchronous reconciliation of older pending transactions without blocking the new request. No permanent polling worker runs between requests.
+
+## Trust assumptions
+
+The proposed compatibility layer operates under the following assumptions:
+
+- **Organizational ownership and trust:** Each participating organization independently operates and trusts its own Orchestrator instances and chaincode execution environment. Organizations recognize each other's identities through configured Membership Service Providers (MSPs) and trusted certificate authorities.
+
+- **Client interaction:** Clients may use the Fabric Gateway SDK or a custom client to interact with the compatibility layer. Requests are typically directed to the client's own organization's Orchestrator, although other authorized Orchestrators may also be used.
+
+- **Multi-organization endorsement:** Participating organizations are assumed to maintain trusted chaincode execution environments and protect their endorsement credentials. The initiating Orchestrator independently verifies endorsement identities, signatures, and execution consistency against the configured namespace policy.
+
+- **Communication and discovery:** Orchestrators rely on authenticated communication channels, such as TLS/mTLS, and configured discovery mechanisms to locate participating instances. Resolved endpoints are not implicitly trusted without identity verification.
+
+- **Fabric-X services:** The compatibility layer relies on Fabric-X for committed-state queries, transaction ordering, endorsement-policy enforcement, MVCC validation, and transaction finality.
 
 ## Compatibility limitations
 
-- **State operations:** The initial implementation supports direct key-based `GetState`, `PutState`, and `DelState` operations using exact ledger keys.
-- **Range queries and iterators:** Ordered traversal, partial composite-key queries, and pagination require Query Service extensions and Validator-Committer support for phantom read validation.
-- **Advanced queries:** Rich queries and history queries remain outside the initial scope.
+- **State operations:** The initial implementation supports direct key-based `GetState`, `PutState`, and `DelState` operations, including exact composite keys.
+- **Range queries and iterators:** Public range queries, partial composite-key scans, and pagination are not yet supported. Extending these operations requires Query Service integration, iterator handling, and appropriate validation of range-query dependencies.
+- **Advanced queries:** Rich queries and history queries remain unsupported. Rich-query support may build on public state enumeration but requires additional query evaluation.
 - **Private data:** Private data collections and their associated chaincode APIs are not supported.
+- **State-based endorsement:** Per-key endorsement policies and validation-parameter APIs are not supported; endorsement currently operates at the Fabric-X namespace level.
+- **Event-only transactions:** Chaincode events are supported for committed write transactions. Transactions containing events but no state writes are currently rejected by the Fabric-X Committer.
 - **Chaincode runtime:** The initial implementation supports Go chaincodes deployed as external Chaincode-as-a-Service (CCaaS) runtimes.
 
 ### Fabric shim API support
@@ -180,8 +197,24 @@ The following table summarizes the Fabric shim APIs supported by the current Go 
 | `GetStateValidationParameter`, `SetStateValidationParameter` | Outside initial scope |
 | `InvokeChaincode` (chaincode-to-chaincode invocation) | Outside initial scope |
 
+### Fabric Samples compatibility evaluation
+
+The initial implementation was evaluated against 15 Go chaincode modules from Hyperledger Fabric Samples using a two-organization Fabric-X deployment. All 154 public chaincode methods were exercised, with existing business logic preserved and deployment-specific CCaaS adaptations applied where necessary.
+
+| Evaluation metric | Result |
+|---|---:|
+| Modules demonstrating functional core operations | 10/15 (66.7%) |
+| Successfully exercised public methods | 90/154 (58.4%) |
+| Modules with all public methods successfully exercised | 2/15 |
+| Committed target-chaincode transactions | 55 |
+
+The evaluation demonstrated asset management, attribute-based access control, token operations, chaincode events, multi-organization endorsement, and native MVCC validation. Asset Transfer Events and ERC-20 achieved complete representative method coverage.
+
+The remaining gaps primarily involve range and composite-key scans, rich and historical queries, private data, and state-based endorsement. Five modules could not complete their principal workflows, and nine successful method probes required auxiliary public-state fixtures.
+
 Unsupported operations and additional compatibility features may be addressed in future iterations.
 
+The detailed compatibility matrix and findings are documented in the [Fabric Samples Compatibility Audit](https://docs.google.com/document/d/1Fjy7RK-4PBqFxN_i5f472OddfVTDNQbnms4dwEyg6bs/edit?usp=sharing), evaluated against Fabric Samples revision `5789681b4f4d` and compatibility prototype revision `e8b67f60a3e2`.
 
 For further architectural details and implementation considerations, see the [Compatibility Layer Design Document](https://docs.google.com/document/d/1eseyFreUHmNmviQoq8qYGqatzMXgYZb79CFnlk6kBqg/edit?tab=t.0) (working draft).
 
@@ -214,19 +247,17 @@ The proposed approach keeps chaincode execution separate from Fabric-X, allowing
 # Testing
 [testing]: #testing
 
-Beyond standard unit tests for individual components such as the Orchestrator, compatibility helper, and lifecycle manager, validating this proposal requires integration and end-to-end testing to ensure correctness and compatibility.
+Beyond standard unit tests for individual components such as the Orchestrator, compatibility helper, and lifecycle manager, validation of this proposal includes integration testing and compatibility evaluation against existing Hyperledger Fabric chaincodes.
 
-The primary goal is to demonstrate that existing Fabric chaincodes can execute on Fabric-X without modifying their business logic, while preserving consistent execution results, endorsement, and commit semantics. To achieve this, we will adopt two complementary strategies:
+An initial evaluation against Hyperledger Fabric Samples has established a baseline of supported operations and identified the principal compatibility gaps. Further validation will follow three complementary strategies:
 
-1. **Chaincode Replay and Differential Testing:** Execute representative chaincodes from the Fabric Samples repository on both traditional Hyperledger Fabric and Fabric-X through the compatibility layer, using identical inputs. Compare chaincode responses, final ledger states, and supported events to verify consistent execution behavior. Additionally, test multi-organization endorsement and MVCC validation.Initial testing will cover supported operations from Fabric Samples. Operations such as GetAllAssets, which depend on GetStateByRange, will be tested once range-query support becomes available.
+1. **Chaincode Compatibility and Differential Testing:** The initial evaluation exercised 154 public methods across 15 Go chaincode modules on a two-organization Fabric-X deployment. Successful transactions were verified against committed ledger outcomes, including multi-organization endorsement, chaincode events, and MVCC validation. Further testing will compare representative chaincodes on traditional Hyperledger Fabric and Fabric-X using equivalent inputs and expected outcomes. Operations such as `GetAllAssets`, which depend on `GetStateByRange`, will be retested once range-query support becomes available.
 
-2. **Lifecycle and Orchestrator Integration:** Test chaincode installation, organizational approvals, and ledger-backed definitions across multiple Orchestrators. Verify that newly started instances can reconstruct lifecycle state, discover other Orchestrators, and handle duplicate requests and transaction finality correctly.
+2. **Lifecycle and Orchestrator Integration:** Test instance-local install and queryinstalled, preparation of unsigned deployment artifacts, native administrator endorsement using fxconfig tx endorse, merge, and submit, ledger commitment, startup and on-demand definition loading, and sequence upgrades. Verify that multiple Orchestrators can resolve remote endpoints and correctly handle duplicate requests, pending outcomes, and reconciliation. 
 
-3. **Performance Evaluation:** Compare transaction latency and throughput between native Fabric-X applications and the compatibility layer under equivalent workloads. Measure end-to-end transaction latency, including commit finality, and sustained throughput for single-organization and multi-organization execution to quantify the overhead introduced by the compatibility layer.
+3. **Performance Evaluation:** Compare transaction latency and throughput between native Fabric-X applications and the compatibility layer under equivalent workloads. Measure end-to-end transaction latency, including commit finality, and sustained throughput for single-organization and multi-organization execution.
 
-The success criteria are that existing Fabric chaincodes produce consistent execution results across participating organizations and that the resulting transactions are correctly validated and committed by Fabric-X.
-
-These tests will run against traditional Hyperledger Fabric and Fabric-X networks, covering both normal execution and failure scenarios. The goal is to demonstrate that the compatibility layer provides a reliable migration path for existing Fabric applications without requiring changes to their chaincode business logic.
+Further testing will address differential compatibility, recovery, and failure scenarios to evaluate the reliability of the proposed migration approach.
 
 # Dependencies
 [dependencies]: #dependencies
@@ -244,7 +275,6 @@ Additional Query Service and Validator-Committer capabilities will be required f
 # Unresolved questions
 [unresolved]: #unresolved-questions
 
-- Should Fabric's package and install lifecycle steps be simplified for CCaaS deployments?
 - How should range queries and phantom-read validation be supported in Fabric-X?
 - What additional coordination is required for reliable transaction recovery across multiple orchestrators?
 - Which additional Fabric chaincode APIs should be prioritized for future compatibility?
